@@ -2,6 +2,7 @@
   "name": "salary-tracker-1930",
   "version": "1.0.0",
   "description": "Финансовый трекер с Node.js и SQLite",
+  "homepage": "https://salary-tracker-1930.vercel.app",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
