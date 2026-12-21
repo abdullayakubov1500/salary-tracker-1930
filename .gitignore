@@ -1,0 +1,7 @@
+.env
+.vercel
+node_modules/
+finance.db
+*.db-wal
+*.db-shm
+*.db-journal

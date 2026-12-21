@@ -202,6 +202,37 @@
   };
 
   // ---------------------------------------------------------------------------
+  // Api (Node.js + SQLite backend при запуске по HTTP)
+  // ---------------------------------------------------------------------------
+  var Api = {
+    isBackend: window.location.protocol === 'http:' || window.location.protocol === 'https:',
+
+    request: function (method, path, body) {
+      var opts = {
+        method: method,
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }
+      };
+      if (body !== undefined) {
+        opts.body = JSON.stringify(body);
+      }
+      return fetch(path, opts).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok) {
+            if (res.status === 401 && path.indexOf('/api/auth/') !== 0) {
+              UI.showAuthScreen('login');
+            }
+            var err = new Error(data.error || ('Ошибка сервера (' + res.status + ')'));
+            err.status = res.status;
+            throw err;
+          }
+          return data;
+        });
+      });
+    }
+  };
+
+  // ---------------------------------------------------------------------------
   // Storage
   // ---------------------------------------------------------------------------
   var Storage = {
@@ -1119,6 +1150,20 @@
     cacheElements: function () {
       UI.els = {
         html: document.documentElement,
+        authScreen: document.getElementById('auth-screen'),
+        appShell: document.getElementById('app-shell'),
+        authTabLogin: document.getElementById('auth-tab-login'),
+        authTabRegister: document.getElementById('auth-tab-register'),
+        authForm: document.getElementById('auth-form'),
+        authUsername: document.getElementById('auth-username'),
+        authPassword: document.getElementById('auth-password'),
+        authConfirmGroup: document.getElementById('auth-confirm-group'),
+        authPasswordConfirm: document.getElementById('auth-password-confirm'),
+        authError: document.getElementById('auth-error'),
+        authSubmit: document.getElementById('auth-submit'),
+        userPanel: document.getElementById('user-panel'),
+        userName: document.getElementById('user-name'),
+        btnLogout: document.getElementById('btn-logout'),
         navLinks: document.querySelectorAll('.app-nav__link'),
         periodControls: document.getElementById('period-controls'),
         pageHome: document.getElementById('page-home'),
@@ -1888,12 +1933,108 @@
         UI.setPage(UI.pageFromHash(), false);
       });
 
+      // Аутентификация
+      var setAuthMode = function (mode) {
+        App.state.authMode = mode === 'register' ? 'register' : 'login';
+        var isReg = App.state.authMode === 'register';
+        UI.els.authTabLogin.classList.toggle('is-active', !isReg);
+        UI.els.authTabLogin.setAttribute('aria-selected', isReg ? 'false' : 'true');
+        UI.els.authTabRegister.classList.toggle('is-active', isReg);
+        UI.els.authTabRegister.setAttribute('aria-selected', isReg ? 'true' : 'false');
+        UI.els.authConfirmGroup.hidden = !isReg;
+        UI.els.authPassword.setAttribute('autocomplete', isReg ? 'new-password' : 'current-password');
+        UI.els.authSubmit.textContent = isReg ? 'Зарегистрироваться' : 'Войти';
+        UI.els.authError.hidden = true;
+        UI.els.authError.textContent = '';
+      };
+
+      UI.setAuthMode = setAuthMode;
+
+      UI.els.authTabLogin.addEventListener('click', function () {
+        setAuthMode('login');
+        UI.els.authUsername.focus();
+      });
+
+      UI.els.authTabRegister.addEventListener('click', function () {
+        setAuthMode('register');
+        UI.els.authUsername.focus();
+      });
+
+      UI.els.authForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var mode = App.state.authMode || 'login';
+        var username = UI.els.authUsername.value.trim();
+        var password = UI.els.authPassword.value;
+        var confirmPwd = UI.els.authPasswordConfirm.value;
+
+        var showAuthErr = function (msg) {
+          UI.els.authError.textContent = msg;
+          UI.els.authError.hidden = false;
+        };
+
+        if (username.length < 3 || username.length > 30) {
+          showAuthErr('Логин должен быть от 3 до 30 символов');
+          UI.els.authUsername.focus();
+          return;
+        }
+        if (password.length < 6) {
+          showAuthErr('Пароль должен быть не короче 6 символов');
+          UI.els.authPassword.focus();
+          return;
+        }
+        if (mode === 'register' && password !== confirmPwd) {
+          showAuthErr('Пароли не совпадают');
+          UI.els.authPasswordConfirm.focus();
+          return;
+        }
+
+        UI.els.authError.hidden = true;
+        UI.els.authSubmit.disabled = true;
+
+        var endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/login';
+        Api.request('POST', endpoint, { username: username, password: password })
+          .then(function () {
+            UI.els.authPassword.value = '';
+            UI.els.authPasswordConfirm.value = '';
+            return App.loadBackendState();
+          })
+          .then(function () {
+            UI.toast(mode === 'register' ? 'Регистрация выполнена' : 'Добро пожаловать!', 'success');
+          })
+          .catch(function (err) {
+            showAuthErr(err.message || 'Ошибка авторизации');
+          })
+          .finally(function () {
+            UI.els.authSubmit.disabled = false;
+          });
+      });
+
+      UI.els.btnLogout.addEventListener('click', function () {
+        Api.request('POST', '/api/auth/logout')
+          .catch(function () { /* игнорируем */ })
+          .finally(function () {
+            App.state.user = null;
+            App.state.transactions = [];
+            App.state.categories = DEFAULT_CATEGORIES.map(function (c) { return Object.assign({}, c); });
+            App.state.period = { kind: 'month', offset: 0 };
+            App.state.filters = { type: 'all', categoryId: 'all', from: '', to: '' };
+            UI.showAuthScreen('login');
+            UI.toast('Вы вышли из аккаунта', 'info');
+          });
+      });
+
       // Переключение темы
       UI.els.themeToggle.addEventListener('click', function () {
         var next = App.state.settings.theme === 'dark' ? 'light' : 'dark';
         App.state.settings.theme = next;
         UI.applyTheme(next);
-        Storage.save(STORAGE_KEYS.settings, App.state.settings);
+        if (Api.isBackend) {
+          Api.request('PATCH', '/api/settings', { theme: next }).catch(function (err) {
+            UI.toast(err.message || 'Не удалось сохранить тему', 'error');
+          });
+        } else {
+          Storage.save(STORAGE_KEYS.settings, App.state.settings);
+        }
       });
 
       // Настройки
@@ -2008,13 +2149,25 @@
             danger: true
           }).then(function (ok) {
             if (!ok) return;
-            Transactions.remove(txId);
-            UI.renderBalance();
-            UI.renderSummary();
-            UI.renderCharts();
-            UI.renderRecent();
-            UI.renderHistory();
-            UI.toast('Операция удалена', 'success');
+            var applyRemove = function () {
+              UI.renderBalance();
+              UI.renderSummary();
+              UI.renderCharts();
+              UI.renderRecent();
+              UI.renderHistory();
+              UI.toast('Операция удалена', 'success');
+            };
+            if (Api.isBackend) {
+              Api.request('DELETE', '/api/transactions/' + encodeURIComponent(txId)).then(function () {
+                App.state.transactions = App.state.transactions.filter(function (t) { return t.id !== txId; });
+                applyRemove();
+              }).catch(function (err) {
+                UI.toast(err.message || 'Ошибка удаления операции', 'error');
+              });
+            } else {
+              Transactions.remove(txId);
+              applyRemove();
+            }
           });
         }
       };
@@ -2065,12 +2218,24 @@
             danger: true
           }).then(function (ok) {
             if (!ok) return;
-            Categories.remove(cat.id);
-            if (App.state.editingCategoryId === cat.id) {
-              UI.resetCategoryForm();
+            var applyCatRemove = function () {
+              if (App.state.editingCategoryId === cat.id) {
+                UI.resetCategoryForm();
+              }
+              UI.renderAll();
+              UI.toast('Категория удалена', 'success');
+            };
+            if (Api.isBackend) {
+              Api.request('DELETE', '/api/categories/' + encodeURIComponent(cat.id)).then(function () {
+                Categories.remove(cat.id);
+                applyCatRemove();
+              }).catch(function (err) {
+                UI.toast(err.message || 'Ошибка удаления категории', 'error');
+              });
+            } else {
+              Categories.remove(cat.id);
+              applyCatRemove();
             }
-            UI.renderAll();
-            UI.toast('Категория удалена', 'success');
           });
         }
       };
@@ -2131,10 +2296,23 @@
             danger: true
           }).then(function (ok) {
             if (!ok) return;
-            Storage.importAll(validated);
-            UI.applyTheme(App.state.settings.theme);
-            UI.renderAll();
-            UI.toast('Импорт завершён', 'success');
+            if (Api.isBackend) {
+              Api.request('POST', '/api/import', parsed).then(function (state) {
+                App.state.transactions = state.transactions || [];
+                App.state.categories = state.categories || [];
+                App.state.settings = state.settings || App.state.settings;
+                UI.applyTheme(App.state.settings.theme);
+                UI.renderAll();
+                UI.toast('Импорт завершён', 'success');
+              }).catch(function (err) {
+                UI.toast(err.message || 'Ошибка импорта', 'error');
+              });
+            } else {
+              Storage.importAll(validated);
+              UI.applyTheme(App.state.settings.theme);
+              UI.renderAll();
+              UI.toast('Импорт завершён', 'success');
+            }
           });
         };
 
@@ -2164,10 +2342,25 @@
           danger: true
         }).then(function (ok) {
           if (!ok) return;
-          Storage.resetAll();
-          UI.resetCategoryForm();
-          UI.renderAll();
-          UI.toast('Данные сброшены', 'info');
+          if (Api.isBackend) {
+            Api.request('POST', '/api/reset').then(function (state) {
+              App.state.transactions = state.transactions || [];
+              App.state.categories = state.categories || [];
+              App.state.settings = state.settings || App.state.settings;
+              App.state.period = { kind: 'month', offset: 0 };
+              App.state.filters = { type: 'all', categoryId: 'all', from: '', to: '' };
+              UI.resetCategoryForm();
+              UI.renderAll();
+              UI.toast('Данные сброшены', 'info');
+            }).catch(function (err) {
+              UI.toast(err.message || 'Ошибка сброса данных', 'error');
+            });
+          } else {
+            Storage.resetAll();
+            UI.resetCategoryForm();
+            UI.renderAll();
+            UI.toast('Данные сброшены', 'info');
+          }
         });
       });
 
@@ -2257,19 +2450,40 @@
         comment: comment
       };
 
-      if (App.state.editingTransactionId) {
-        Transactions.update(App.state.editingTransactionId, payload);
-      } else {
-        Transactions.add(payload);
-      }
+      var finishTxSave = function () {
+        UI.closeModal(UI.els.modalTransaction);
+        UI.renderBalance();
+        UI.renderSummary();
+        UI.renderCharts();
+        UI.renderRecent();
+        UI.renderHistory();
+        UI.toast('Операция сохранена', 'success');
+      };
 
-      UI.closeModal(UI.els.modalTransaction);
-      UI.renderBalance();
-      UI.renderSummary();
-      UI.renderCharts();
-      UI.renderRecent();
-      UI.renderHistory();
-      UI.toast('Операция сохранена', 'success');
+      if (Api.isBackend) {
+        var editingId = App.state.editingTransactionId;
+        var method = editingId ? 'PUT' : 'POST';
+        var path = editingId ? ('/api/transactions/' + encodeURIComponent(editingId)) : '/api/transactions';
+        Api.request(method, path, payload).then(function (savedTx) {
+          if (editingId) {
+            App.state.transactions = App.state.transactions.map(function (t) {
+              return t.id === editingId ? savedTx : t;
+            });
+          } else {
+            App.state.transactions.push(savedTx);
+          }
+          finishTxSave();
+        }).catch(function (err) {
+          showError(err.message || 'Не удалось сохранить операцию');
+        });
+      } else {
+        if (App.state.editingTransactionId) {
+          Transactions.update(App.state.editingTransactionId, payload);
+        } else {
+          Transactions.add(payload);
+        }
+        finishTxSave();
+      }
     },
 
     handleCategorySubmit: function () {
@@ -2301,20 +2515,71 @@
           UI.els.catName.focus();
           return;
         }
-        Categories.update(editingId, { name: name, icon: icon, color: color });
-        UI.resetCategoryForm();
-        UI.renderAll();
-        UI.toast('Категория обновлена', 'success');
+        if (Api.isBackend) {
+          Api.request('PUT', '/api/categories/' + encodeURIComponent(editingId), { name: name, icon: icon, color: color })
+            .then(function (updated) {
+              App.state.categories = App.state.categories.map(function (c) {
+                return c.id === editingId ? updated : c;
+              });
+              UI.resetCategoryForm();
+              UI.renderAll();
+              UI.toast('Категория обновлена', 'success');
+            })
+            .catch(function (err) {
+              showError(err.message || 'Не удалось обновить категорию');
+            });
+        } else {
+          Categories.update(editingId, { name: name, icon: icon, color: color });
+          UI.resetCategoryForm();
+          UI.renderAll();
+          UI.toast('Категория обновлена', 'success');
+        }
       } else {
         if (Categories.isNameTaken(type, name)) {
           showError('Категория с таким названием уже существует');
           UI.els.catName.focus();
           return;
         }
-        Categories.add({ type: type, name: name, icon: icon, color: color });
-        UI.resetCategoryForm();
-        UI.renderAll();
-        UI.toast('Категория добавлена', 'success');
+        if (Api.isBackend) {
+          Api.request('POST', '/api/categories', { type: type, name: name, icon: icon, color: color })
+            .then(function (created) {
+              App.state.categories.push(created);
+              UI.resetCategoryForm();
+              UI.renderAll();
+              UI.toast('Категория добавлена', 'success');
+            })
+            .catch(function (err) {
+              showError(err.message || 'Не удалось добавить категорию');
+            });
+        } else {
+          Categories.add({ type: type, name: name, icon: icon, color: color });
+          UI.resetCategoryForm();
+          UI.renderAll();
+          UI.toast('Категория добавлена', 'success');
+        }
+      }
+    },
+
+    showAuthScreen: function (mode) {
+      if (typeof UI.setAuthMode === 'function') {
+        UI.setAuthMode(mode || 'login');
+      }
+      UI.els.appShell.hidden = true;
+      UI.els.authScreen.hidden = false;
+      UI.els.userPanel.hidden = true;
+      UI.els.authPassword.value = '';
+      UI.els.authPasswordConfirm.value = '';
+      UI.els.authUsername.focus();
+    },
+
+    showAppShell: function (user) {
+      UI.els.authScreen.hidden = true;
+      UI.els.appShell.hidden = false;
+      if (user && user.username) {
+        UI.els.userName.textContent = '👤 ' + user.username;
+        UI.els.userPanel.hidden = false;
+      } else {
+        UI.els.userPanel.hidden = true;
       }
     }
   };
@@ -2325,6 +2590,8 @@
   var App = {
     state: {
       page: 'home',
+      authMode: 'login',
+      user: null,
       transactions: [],
       categories: [],
       settings: {},
@@ -2335,7 +2602,41 @@
       storageAvailable: true
     },
 
+    loadBackendState: function () {
+      return Api.request('GET', '/api/state').then(function (state) {
+        App.state.user = state.user || null;
+        App.state.transactions = Array.isArray(state.transactions) ? state.transactions : [];
+        App.state.categories = Array.isArray(state.categories) ? state.categories : [];
+        App.state.settings = state.settings || { version: 1, theme: 'light', currency: 'RUB' };
+        UI.showAppShell(App.state.user);
+        UI.applyTheme(App.state.settings.theme);
+        UI.renderAll();
+      });
+    },
+
     init: function () {
+      if (Api.isBackend) {
+        App.state.settings = { version: 1, theme: 'light', currency: 'RUB' };
+        App.state.categories = DEFAULT_CATEGORIES.map(function (c) { return Object.assign({}, c); });
+        App.state.transactions = [];
+        UI.init();
+        UI.els.appShell.hidden = true;
+
+        Api.request('GET', '/api/auth/me')
+          .then(function () {
+            return App.loadBackendState();
+          })
+          .catch(function (err) {
+            if (err && err.status === 401) {
+              UI.showAuthScreen('login');
+            } else {
+              UI.showAuthScreen('login');
+              UI.toast('Не удалось подключиться к серверу', 'error');
+            }
+          });
+        return;
+      }
+
       App.state.storageAvailable = Storage.checkAvailability();
 
       var corruptNotified = false;
